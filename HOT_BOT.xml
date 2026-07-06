@@ -1,0 +1,312 @@
+import asyncio
+import json
+import websockets
+import numpy as np
+import pandas as pd
+from datetime import datetime
+import logging
+
+# Configuration Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[logging.FileHandler('bot_deriv.log'), logging.StreamHandler()]
+)
+
+class DerivBot:
+    def __init__(self):
+        # ============ CONFIGURATION ============
+        self.API_TOKEN = "VOTRE_TOKEN_DERIV"  # Obtenez-le sur app.deriv.com
+        self.APP_ID = "1089"
+        self.SYMBOL = "R_100"  # Volatility 100 Index
+        self.STAKE_INITIAL = 1.0  # Mise initiale en USD
+        self.DURATION = 5  # Durée en ticks
+        self.DURATION_UNIT = "t"
+        
+        # ============ GESTION DES RISQUES ============
+        self.MAX_LOSS_DAILY = 20.0  # Perte max journalière
+        self.MAX_PROFIT_DAILY = 30.0  # Take Profit journalier
+        self.MAX_MARTINGALE = 3  # Max 3 niveaux martingale
+        self.MARTINGALE_FACTOR = 2.1  # Facteur multiplicateur
+        self.MIN_CONFIRMATIONS = 4  # Min 4/5 confirmations pour trader
+        
+        # ============ VARIABLES ============
+        self.ws = None
+        self.prices = []
+        self.current_stake = self.STAKE_INITIAL
+        self.consecutive_losses = 0
+        self.total_profit = 0
+        self.wins = 0
+        self.losses = 0
+        self.in_trade = False
+        self.trade_history = []
+        
+    # ============ INDICATEURS TECHNIQUES ============
+    
+    def calculate_rsi(self, prices, period=14):
+        if len(prices) < period + 1:
+            return 50
+        deltas = np.diff(prices)
+        gains = np.where(deltas > 0, deltas, 0)
+        losses = np.where(deltas < 0, -deltas, 0)
+        avg_gain = np.mean(gains[-period:])
+        avg_loss = np.mean(losses[-period:])
+        if avg_loss == 0:
+            return 100
+        rs = avg_gain / avg_loss
+        return 100 - (100 / (1 + rs))
+    
+    def calculate_ema(self, prices, period):
+        if len(prices) < period:
+            return prices[-1]
+        prices_series = pd.Series(prices)
+        return prices_series.ewm(span=period, adjust=False).mean().iloc[-1]
+    
+    def calculate_macd(self, prices):
+        if len(prices) < 26:
+            return 0, 0, 0
+        ema12 = pd.Series(prices).ewm(span=12, adjust=False).mean()
+        ema26 = pd.Series(prices).ewm(span=26, adjust=False).mean()
+        macd_line = ema12 - ema26
+        signal_line = macd_line.ewm(span=9, adjust=False).mean()
+        histogram = macd_line - signal_line
+        return macd_line.iloc[-1], signal_line.iloc[-1], histogram.iloc[-1]
+    
+    def calculate_bollinger(self, prices, period=20, std_dev=2):
+        if len(prices) < period:
+            return prices[-1], prices[-1], prices[-1]
+        recent = prices[-period:]
+        sma = np.mean(recent)
+        std = np.std(recent)
+        upper = sma + (std_dev * std)
+        lower = sma - (std_dev * std)
+        return upper, sma, lower
+    
+    def calculate_stochastic(self, prices, period=14):
+        if len(prices) < period:
+            return 50
+        recent = prices[-period:]
+        highest = max(recent)
+        lowest = min(recent)
+        if highest == lowest:
+            return 50
+        return ((prices[-1] - lowest) / (highest - lowest)) * 100
+    
+    # ============ ANALYSE MULTI-CONFIRMATIONS ============
+    
+    def analyze_market(self):
+        if len(self.prices) < 50:
+            return None, 0
+        
+        current_price = self.prices[-1]
+        
+        # Calcul des indicateurs
+        rsi = self.calculate_rsi(self.prices)
+        ema9 = self.calculate_ema(self.prices, 9)
+        ema21 = self.calculate_ema(self.prices, 21)
+        ema50 = self.calculate_ema(self.prices, 50)
+        macd, signal, hist = self.calculate_macd(self.prices)
+        bb_upper, bb_mid, bb_lower = self.calculate_bollinger(self.prices)
+        stoch = self.calculate_stochastic(self.prices)
+        
+        # ============ SIGNAUX ACHAT (CALL) ============
+        buy_confirmations = 0
+        buy_signals = []
+        
+        if rsi < 35:  # Survendu
+            buy_confirmations += 1
+            buy_signals.append(f"RSI survendu ({rsi:.1f})")
+        
+        if ema9 > ema21 > ema50:  # Tendance haussière
+            buy_confirmations += 1
+            buy_signals.append("EMA alignées haussières")
+        
+        if macd > signal and hist > 0:  # MACD haussier
+            buy_confirmations += 1
+            buy_signals.append("MACD haussier")
+        
+        if current_price <= bb_lower:  # Prix sous BB
+            buy_confirmations += 1
+            buy_signals.append("Prix sous Bollinger")
+        
+        if stoch < 20:  # Stochastique survendu
+            buy_confirmations += 1
+            buy_signals.append(f"Stoch survendu ({stoch:.1f})")
+        
+        # ============ SIGNAUX VENTE (PUT) ============
+        sell_confirmations = 0
+        sell_signals = []
+        
+        if rsi > 65:  # Suracheté
+            sell_confirmations += 1
+            sell_signals.append(f"RSI suracheté ({rsi:.1f})")
+        
+        if ema9 < ema21 < ema50:  # Tendance baissière
+            sell_confirmations += 1
+            sell_signals.append("EMA alignées baissières")
+        
+        if macd < signal and hist < 0:  # MACD baissier
+            sell_confirmations += 1
+            sell_signals.append("MACD baissier")
+        
+        if current_price >= bb_upper:  # Prix au-dessus BB
+            sell_confirmations += 1
+            sell_signals.append("Prix au-dessus Bollinger")
+        
+        if stoch > 80:  # Stochastique suracheté
+            sell_confirmations += 1
+            sell_signals.append(f"Stoch suracheté ({stoch:.1f})")
+        
+        # ============ DÉCISION ============
+        if buy_confirmations >= self.MIN_CONFIRMATIONS:
+            logging.info(f"🟢 SIGNAL CALL - Confirmations: {buy_confirmations}/5")
+            logging.info(f"   Raisons: {', '.join(buy_signals)}")
+            return "CALL", buy_confirmations
+        
+        elif sell_confirmations >= self.MIN_CONFIRMATIONS:
+            logging.info(f"🔴 SIGNAL PUT - Confirmations: {sell_confirmations}/5")
+            logging.info(f"   Raisons: {', '.join(sell_signals)}")
+            return "PUT", sell_confirmations
+        
+        return None, 0
+    
+    # ============ GESTION DES RISQUES ============
+    
+    def check_risk_limits(self):
+        if self.total_profit <= -self.MAX_LOSS_DAILY:
+            logging.warning(f"🛑 STOP LOSS ATTEINT: {self.total_profit:.2f} USD")
+            return False
+        if self.total_profit >= self.MAX_PROFIT_DAILY:
+            logging.info(f"🎯 TAKE PROFIT ATTEINT: {self.total_profit:.2f} USD")
+            return False
+        return True
+    
+    def update_stake(self, won):
+        if won:
+            self.current_stake = self.STAKE_INITIAL
+            self.consecutive_losses = 0
+            self.wins += 1
+        else:
+            self.consecutive_losses += 1
+            self.losses += 1
+            if self.consecutive_losses < self.MAX_MARTINGALE:
+                self.current_stake = round(self.current_stake * self.MARTINGALE_FACTOR, 2)
+            else:
+                logging.warning("⚠️ Reset martingale - retour à la mise initiale")
+                self.current_stake = self.STAKE_INITIAL
+                self.consecutive_losses = 0
+    
+    # ============ CONNEXION & TRADING ============
+    
+    async def connect(self):
+        url = f"wss://ws.binaryws.com/websockets/v3?app_id={self.APP_ID}"
+        self.ws = await websockets.connect(url)
+        await self.authorize()
+    
+    async def authorize(self):
+        await self.ws.send(json.dumps({"authorize": self.API_TOKEN}))
+        response = json.loads(await self.ws.recv())
+        if "error" in response:
+            logging.error(f"Erreur auth: {response['error']}")
+            return False
+        logging.info(f"✅ Connecté - Balance: {response['authorize']['balance']} {response['authorize']['currency']}")
+        return True
+    
+    async def subscribe_ticks(self):
+        await self.ws.send(json.dumps({"ticks": self.SYMBOL, "subscribe": 1}))
+    
+    async def place_trade(self, contract_type):
+        if self.in_trade:
+            return
+        
+        self.in_trade = True
+        proposal = {
+            "proposal": 1,
+            "amount": self.current_stake,
+            "basis": "stake",
+            "contract_type": contract_type,
+            "currency": "USD",
+            "duration": self.DURATION,
+            "duration_unit": self.DURATION_UNIT,
+            "symbol": self.SYMBOL
+        }
+        
+        await self.ws.send(json.dumps(proposal))
+        response = json.loads(await self.ws.recv())
+        
+        if "proposal" in response:
+            proposal_id = response["proposal"]["id"]
+            await self.ws.send(json.dumps({
+                "buy": proposal_id,
+                "price": self.current_stake
+            }))
+            buy_response = json.loads(await self.ws.recv())
+            
+            if "buy" in buy_response:
+                contract_id = buy_response["buy"]["contract_id"]
+                logging.info(f"📈 Trade ouvert: {contract_type} | Mise: {self.current_stake} USD")
+                await self.monitor_contract(contract_id)
+    
+    async def monitor_contract(self, contract_id):
+        await self.ws.send(json.dumps({
+            "proposal_open_contract": 1,
+            "contract_id": contract_id,
+            "subscribe": 1
+        }))
+        
+        while True:
+            response = json.loads(await self.ws.recv())
+            if "proposal_open_contract" in response:
+                contract = response["proposal_open_contract"]
+                if contract.get("is_sold"):
+                    profit = float(contract["profit"])
+                    won = profit > 0
+                    self.total_profit += profit
+                    self.update_stake(won)
+                    
+                    status = "✅ WIN" if won else "❌ LOSS"
+                    logging.info(f"{status} | Profit: {profit:.2f} | Total: {self.total_profit:.2f} | W/L: {self.wins}/{self.losses}")
+                    
+                    self.in_trade = False
+                    break
+            elif "tick" in response:
+                self.prices.append(float(response["tick"]["quote"]))
+    
+    async def run(self):
+        await self.connect()
+        await self.subscribe_ticks()
+        
+        logging.info("🚀 Bot démarré - En attente de signaux...")
+        
+        while True:
+            try:
+                if not self.check_risk_limits():
+                    logging.info("Bot arrêté - Limite atteinte")
+                    break
+                
+                response = json.loads(await self.ws.recv())
+                
+                if "tick" in response:
+                    price = float(response["tick"]["quote"])
+                    self.prices.append(price)
+                    
+                    # Garder les 200 derniers prix
+                    if len(self.prices) > 200:
+                        self.prices = self.prices[-200:]
+                    
+                    # Analyser et trader
+                    if not self.in_trade and len(self.prices) >= 50:
+                        signal, confirmations = self.analyze_market()
+                        if signal:
+                            await self.place_trade(signal)
+            
+            except Exception as e:
+                logging.error(f"Erreur: {e}")
+                await asyncio.sleep(5)
+                await self.connect()
+                await self.subscribe_ticks()
+
+# ============ LANCEMENT ============
+if __name__ == "__main__":
+    bot = DerivBot()
+    asyncio.run(bot.run())
